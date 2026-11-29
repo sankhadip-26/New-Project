@@ -1,0 +1,55 @@
+WITH old_tags AS (
+  SELECT
+    product_id,
+    MAX(color) AS color
+  FROM `slikk-prod.slikksilver.product_tags`
+  GROUP BY product_id
+),
+
+new_tags AS (
+  SELECT
+    product_id,
+    ANY_VALUE(division) AS division,
+    ANY_VALUE(category) AS category,
+    ANY_VALUE(article_type) AS article_type,
+    ANY_VALUE(gender) AS gender
+  FROM `slikk-prod.slikkanalytics.silver_new_product_tags`
+  GROUP BY product_id
+)
+
+SELECT
+  nt.division AS division,
+  COALESCE(pb.name, 'NA') AS brand,
+  pp.sku AS sku_code,
+  pp.variant_id AS style_code,
+  nt.gender AS gender,
+  nt.category AS category,
+  nt.article_type AS article_type,
+  pp.is_active AS is_active,
+  pp.size AS size,
+
+  -- Additional reference fields
+  LOWER(sc.code) AS company_code,
+  pp.skid AS skid,
+  ot.color AS color
+
+FROM `slikk-prod.slikkprodpublic.product_product` pp
+
+LEFT JOIN `slikk-prod.slikkprodpublic.store_company` sc
+  ON pp.company_id = sc.id
+
+LEFT JOIN `slikk-prod.slikkprodpublic.product_brand` pb
+  ON pp.brand_id = pb.id
+
+LEFT JOIN old_tags ot
+  ON pp.id = ot.product_id
+
+LEFT JOIN new_tags nt
+  ON pp.id = nt.product_id
+
+ORDER BY
+  division,
+  brand,
+  style_code,
+  size,
+  sku_code;
