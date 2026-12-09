@@ -1,0 +1,1960 @@
+WITH
+
+-- =====================================================
+-- BLOCK 1: CONFIGURATION
+-- Change filters and grading periods here
+-- =====================================================
+
+config AS (
+  SELECT
+    CURRENT_DATE('Asia/Kolkata') AS snapshot_date,
+
+    DATE_SUB(
+      CURRENT_DATE('Asia/Kolkata'),
+      INTERVAL 90 DAY
+    ) AS actual_start_date,
+
+    DATE_SUB(
+      CURRENT_DATE('Asia/Kolkata'),
+      INTERVAL 1 DAY
+    ) AS actual_end_date,
+
+    DATE '2026-08-01' AS baseline_start_date,
+    DATE '2026-08-31' AS baseline_end_date,
+
+    -- CAST(NULL AS STRING) AS division_filter,
+    -- CAST(NULL AS STRING) AS brand_filter
+    'footwear' AS division_filter,
+    'red tape' as brand_filter
+),
+
+
+-- =====================================================
+-- BLOCK 2: PRODUCT MASTER
+-- Common for current and historical inventory
+-- =====================================================
+
+new_tags AS (
+  SELECT
+    product_id,
+    MAX(division) AS division,
+    MAX(category) AS category,
+    MAX(article_type) AS article_type
+
+  FROM `slikk-prod.slikkanalytics.silver_new_product_tags`
+
+  GROUP BY 1
+),
+
+product_master AS (
+  SELECT
+    pp.id AS product_id,
+    pp.sku,
+    pp.variant_id AS style_id,
+
+    LOWER(sc.code) AS company_code,
+
+    COALESCE(nt.division, 'NA') AS division,
+    COALESCE(pb.name, 'NA') AS brand,
+    COALESCE(nt.category, 'NA') AS category,
+    COALESCE(nt.article_type, 'NA') AS article_type,
+
+    CASE
+      WHEN UPPER(TRIM(pa.gender)) IN ('MEN', 'MENS')
+        THEN 'MEN'
+
+      WHEN UPPER(TRIM(pa.gender)) IN ('WOMEN', 'WOMENS')
+        THEN 'WOMEN'
+
+      ELSE COALESCE(
+        UPPER(TRIM(pa.gender)),
+        'NA'
+      )
+    END AS gender,
+
+    pp.size,
+
+    NULLIF(
+      TRIM(
+        REGEXP_REPLACE(
+          UPPER(TRIM(pp.size)),
+          r'(^UK\s*|\s*UK$)',
+          ''
+        )
+      ),
+      ''
+    ) AS normalized_size,
+
+    COALESCE(pp.is_active, FALSE) AS is_active
+
+  FROM
+    `slikk-prod.slikkprodpublic.product_product` pp
+
+  LEFT JOIN
+    `slikk-prod.slikkprodpublic.product_brand` pb
+    ON pp.brand_id = pb.id
+
+  LEFT JOIN
+    `slikk-prod.slikkprodpublic.store_company` sc
+    ON pp.company_id = sc.id
+
+  LEFT JOIN new_tags nt
+    ON pp.id = nt.product_id
+
+  LEFT JOIN
+    `slikk-prod.slikkprodpublic.product_style` ps
+    ON pp.style_ref_id = ps.id
+
+  LEFT JOIN
+    `slikk-prod.slikkprodpublic.product_articletype` pa
+    ON ps.article_type_id = pa.id
+
+  WHERE
+    pp.variant_id IS NOT NULL
+    AND TRIM(CAST(pp.variant_id AS STRING)) != ''
+),
+
+style_master AS (
+  SELECT
+    style_id,
+
+    MAX(division) AS division,
+    MAX(brand) AS brand,
+    MAX(category) AS category,
+    MAX(article_type) AS article_type,
+    MAX(gender) AS gender,
+
+    LOGICAL_OR(is_active) AS is_active
+
+  FROM product_master
+
+  GROUP BY style_id
+),
+
+
+-- =====================================================
+-- BLOCK 3: INVENTORY MASTER
+-- Original inventory reference logic retained
+-- =====================================================
+
+-- -----------------------------------------------------
+-- 3A. Current physical inventory
+-- Original source, joins and store codes
+-- -----------------------------------------------------
+
+inventory_agg AS (
+  SELECT
+    pi.product_id,
+    pp.sku,
+    sc.code AS company_code,
+
+    pt.brand,
+    pt.fashion_style,
+    pt.category,
+    pt.division,
+    pt.article_type,
+    pt.subcategory,
+    pt.gender,
+    pp.size,
+    pt.product_type,
+
+    pp.variant_id AS style_id,
+
+    SUM(
+      CASE
+        WHEN ss.code = 'slikk102'
+        THEN pi.quantity
+      END
+    ) AS current_quantity_in_slikk102,
+
+    SUM(
+      CASE
+        WHEN ss.code = 'slikk103'
+        THEN pi.quantity
+      END
+    ) AS current_quantity_in_slikk103,
+
+    SUM(
+      CASE
+        WHEN ss.code = 'slikk104'
+        THEN pi.quantity
+      END
+    ) AS current_quantity_in_slikk104,
+
+    SUM(
+      CASE
+        WHEN ss.code = 'slikk101'
+        THEN pi.quantity
+      END
+    ) AS current_quantity_in_slikk101,
+
+    SUM(
+      CASE
+        WHEN ss.code = 'slikk105'
+        THEN pi.quantity
+      END
+    ) AS current_quantity_in_slikk105,
+
+    SUM(
+      CASE
+        WHEN ss.code = 'slikk106'
+        THEN pi.quantity
+      END
+    ) AS current_quantity_in_slikk106,
+
+    SUM(
+      CASE
+        WHEN ss.code = 'DHLBLR101'
+        THEN pi.quantity
+      END
+    ) AS current_quantity_in_dhl,
+
+    SUM(
+      CASE
+        WHEN ss.code = 'Slikk107'
+        THEN pi.quantity
+      END
+    ) AS current_quantity_in_slikk107
+
+  FROM
+    `slikk-prod.slikkprodpublic.product_inventory` pi
+
+  JOIN
+    `slikk-prod.slikkprodpublic.store_store` ss
+    ON pi.store_id = ss.id
+
+  JOIN
+    `slikk-prod.slikkprodpublic.product_product` pp
+    ON pp.id = pi.product_id
+
+  JOIN
+    `slikk-prod.slikkprodpublic.store_company` sc
+    ON pp.company_id = sc.id
+
+  JOIN
+    `slikk-prod.slikkprodpublic.product_brand` pb
+    ON pb.id = pp.brand_id
+
+  JOIN
+    `slikk-prod.slikksilver.product_tags` pt
+    ON pt.product_id = pi.product_id
+
+  -- No inventory quantity filter
+  -- No active status filter
+  -- No store filter
+
+  GROUP BY ALL
+),
+
+
+-- -----------------------------------------------------
+-- 3B. QC aggregation
+-- Original reference logic
+-- -----------------------------------------------------
+
+qc_agg AS (
+  SELECT
+    gdn_inner.indent_note_id,
+    qc_inner.sku,
+    qc_inner.company_id,
+    grn_inner.store_id,
+
+    SUM(qc_inner.qc_passed) AS qc_passed
+
+  FROM
+    `slikk-prod.slikkprodpublic.product_goodsqualitycheck`
+      qc_inner
+
+  JOIN
+    `slikk-prod.slikkprodpublic.product_goodsreceivednote`
+      grn_inner
+    ON qc_inner.grn_id = grn_inner.id
+
+  JOIN
+    `slikk-prod.slikkprodpublic.product_goodsshipment`
+      s_inner
+    ON grn_inner.shipment_id = COALESCE(
+      s_inner.parent_shipment_id,
+      s_inner.id
+    )
+
+  JOIN
+    `slikk-prod.slikkprodpublic.product_goodsdispatchnote`
+      gdn_inner
+    ON s_inner.gdn_id = gdn_inner.id
+
+  GROUP BY 1, 2, 3, 4
+),
+
+
+-- -----------------------------------------------------
+-- 3C. Stock transfer calculations
+-- Original yet-to-pick and yet-to-inward logic
+-- -----------------------------------------------------
+
+stock_transfer_base AS (
+  SELECT
+    i.sku,
+
+    LOWER(sc.code) AS company_code,
+
+    target_store.code AS target_store,
+
+    SUM(i.synced_quantity) AS synced_quantity,
+
+    SUM(i.quantity_accepted) AS quantity_accepted,
+
+    SUM(
+      COALESCE(qc.qc_passed, 0)
+    ) AS grn_qty,
+
+    SUM(
+      CASE
+        WHEN LOWER(inote.status) = 'fulfilled'
+          THEN 0
+
+        ELSE GREATEST(
+          i.synced_quantity - i.quantity_accepted,
+          0
+        )
+      END
+    ) AS in_transit_yet_to_pick,
+
+    SUM(
+      CASE
+        WHEN DATE(
+          inote.create_date + INTERVAL 330 MINUTE
+        ) >= DATE_SUB(
+          CURRENT_DATE('Asia/Kolkata'),
+          INTERVAL 2 MONTH
+        )
+
+        THEN GREATEST(
+          i.quantity_accepted
+            - COALESCE(qc.qc_passed, 0),
+          0
+        )
+
+        ELSE 0
+      END
+    ) AS in_transit_yet_to_inward,
+
+    SUM(
+      CASE
+        WHEN LOWER(inote.status) = 'fulfilled'
+
+        THEN GREATEST(
+          i.synced_quantity - i.quantity_accepted,
+          0
+        )
+
+        ELSE 0
+      END
+    ) AS qty_in_source_not_picked,
+
+    SUM(
+      CASE
+        WHEN DATE(
+          inote.create_date + INTERVAL 330 MINUTE
+        ) >= DATE_SUB(
+          CURRENT_DATE('Asia/Kolkata'),
+          INTERVAL 2 MONTH
+        )
+
+        THEN 0
+
+        ELSE GREATEST(
+          i.quantity_accepted
+            - COALESCE(qc.qc_passed, 0),
+          0
+        )
+      END
+    ) AS qty_not_found
+
+  FROM
+    `slikk-prod.slikkprodpublic.product_intentnoteitem` i
+
+  JOIN
+    `slikk-prod.slikkprodpublic.product_intentnote` inote
+    ON i.intent_note_id = inote.id
+
+  JOIN
+    `slikk-prod.slikkprodpublic.store_company` sc
+    ON i.company_id = sc.id
+
+  JOIN
+    `slikk-prod.slikkprodpublic.store_store` source_store
+    ON source_store.id = inote.source_store_id
+
+  JOIN
+    `slikk-prod.slikkprodpublic.store_store` target_store
+    ON target_store.id = inote.target_store_id
+
+  LEFT JOIN qc_agg qc
+    ON qc.indent_note_id = i.intent_note_id
+    AND qc.sku = i.sku
+    AND qc.company_id = i.company_id
+    AND qc.store_id = inote.target_store_id
+
+  WHERE
+    LOWER(inote.status) NOT IN (
+      'rejected',
+      'draft'
+    )
+
+  GROUP BY ALL
+),
+
+
+-- -----------------------------------------------------
+-- 3D. Store-wise in-transit inventory
+-- Original store codes and HAVING condition
+-- -----------------------------------------------------
+
+in_transit_summary AS (
+  SELECT
+    sku,
+    LOWER(company_code) AS company_code,
+
+    SUM(COALESCE(
+      CASE
+        WHEN target_store = 'slikk101'
+        THEN in_transit_yet_to_pick
+          + in_transit_yet_to_inward
+      END,
+      0
+    )) AS in_transit_qty_in_slikk101,
+
+    SUM(COALESCE(
+      CASE
+        WHEN target_store = 'slikk102'
+        THEN in_transit_yet_to_pick
+          + in_transit_yet_to_inward
+      END,
+      0
+    )) AS in_transit_qty_in_slikk102,
+
+    SUM(COALESCE(
+      CASE
+        WHEN target_store = 'slikk103'
+        THEN in_transit_yet_to_pick
+          + in_transit_yet_to_inward
+      END,
+      0
+    )) AS in_transit_qty_in_slikk103,
+
+    SUM(COALESCE(
+      CASE
+        WHEN target_store = 'slikk104'
+        THEN in_transit_yet_to_pick
+          + in_transit_yet_to_inward
+      END,
+      0
+    )) AS in_transit_qty_in_slikk104,
+
+    SUM(COALESCE(
+      CASE
+        WHEN target_store = 'slikk105'
+        THEN in_transit_yet_to_pick
+          + in_transit_yet_to_inward
+      END,
+      0
+    )) AS in_transit_qty_in_slikk105,
+
+    SUM(COALESCE(
+      CASE
+        WHEN target_store = 'slikk106'
+        THEN in_transit_yet_to_pick
+          + in_transit_yet_to_inward
+      END,
+      0
+    )) AS in_transit_qty_in_slikk106,
+
+    SUM(COALESCE(
+      CASE
+        WHEN target_store = 'DHLBLR101'
+        THEN in_transit_yet_to_pick
+          + in_transit_yet_to_inward
+      END,
+      0
+    )) AS in_transit_qty_in_dhl,
+
+    SUM(COALESCE(
+      CASE
+        WHEN target_store = 'Slikk107'
+        THEN in_transit_yet_to_pick
+          + in_transit_yet_to_inward
+      END,
+      0
+    )) AS in_transit_qty_in_slikk107
+
+  FROM stock_transfer_base
+
+  GROUP BY ALL
+
+  HAVING
+    SUM(in_transit_yet_to_pick)
+      + SUM(in_transit_yet_to_inward) > 0
+),
+
+
+-- -----------------------------------------------------
+-- 3E. Original current + transit mapping
+-- -----------------------------------------------------
+
+inv_agg_final AS (
+  SELECT
+    i.*,
+
+    its.* EXCEPT (
+      sku,
+      company_code
+    )
+
+  FROM inventory_agg i
+
+  FULL OUTER JOIN in_transit_summary its
+    ON i.sku = its.sku
+    AND LOWER(i.company_code) = its.company_code
+),
+
+
+-- -----------------------------------------------------
+-- 3F. Original inventory base
+-- Sales/DRR join removed because not required here
+-- Original MAX and COALESCE retained
+-- -----------------------------------------------------
+
+inventory_base AS (
+  SELECT
+    product_id,
+    sku,
+    LOWER(company_code) AS company_code,
+
+    fashion_style,
+    category,
+    subcategory,
+    article_type,
+    division,
+    brand,
+    gender,
+    size,
+    product_type,
+    style_id,
+
+    COALESCE(
+      MAX(current_quantity_in_slikk101), 0
+    ) AS slikk101_current_inventory,
+
+    COALESCE(
+      MAX(current_quantity_in_slikk102), 0
+    ) AS slikk102_current_inventory,
+
+    COALESCE(
+      MAX(current_quantity_in_slikk103), 0
+    ) AS slikk103_current_inventory,
+
+    COALESCE(
+      MAX(current_quantity_in_slikk104), 0
+    ) AS slikk104_current_inventory,
+
+    COALESCE(
+      MAX(current_quantity_in_slikk105), 0
+    ) AS slikk105_current_inventory,
+
+    COALESCE(
+      MAX(current_quantity_in_slikk106), 0
+    ) AS slikk106_current_inventory,
+
+    COALESCE(
+      MAX(current_quantity_in_slikk107), 0
+    ) AS slikk107_current_inventory,
+
+    COALESCE(
+      MAX(current_quantity_in_dhl), 0
+    ) AS dhlblr101_current_inventory,
+
+    COALESCE(
+      MAX(in_transit_qty_in_slikk101), 0
+    ) AS slikk101_in_transit_inventory,
+
+    COALESCE(
+      MAX(in_transit_qty_in_slikk102), 0
+    ) AS slikk102_in_transit_inventory,
+
+    COALESCE(
+      MAX(in_transit_qty_in_slikk103), 0
+    ) AS slikk103_in_transit_inventory,
+
+    COALESCE(
+      MAX(in_transit_qty_in_slikk104), 0
+    ) AS slikk104_in_transit_inventory,
+
+    COALESCE(
+      MAX(in_transit_qty_in_slikk105), 0
+    ) AS slikk105_in_transit_inventory,
+
+    COALESCE(
+      MAX(in_transit_qty_in_slikk106), 0
+    ) AS slikk106_in_transit_inventory,
+
+    COALESCE(
+      MAX(in_transit_qty_in_slikk107), 0
+    ) AS slikk107_in_transit_inventory,
+
+    COALESCE(
+      MAX(in_transit_qty_in_dhl), 0
+    ) AS dhlblr101_in_transit_inventory
+
+  FROM inv_agg_final
+
+  GROUP BY ALL
+),
+
+
+-- -----------------------------------------------------
+-- 3G. Inventory totals
+-- Same original effective inventory formula
+-- -----------------------------------------------------
+
+inventory_totals AS (
+  SELECT
+    *,
+
+    (
+        slikk101_current_inventory
+      + slikk103_current_inventory
+      + slikk104_current_inventory
+      + slikk105_current_inventory
+      + slikk106_current_inventory
+      + slikk107_current_inventory
+    ) AS total_ds_current_inventory,
+
+    (
+        slikk102_current_inventory
+      + dhlblr101_current_inventory
+    ) AS total_mh_current_inventory,
+
+    (
+        slikk101_current_inventory
+      + slikk102_current_inventory
+      + slikk103_current_inventory
+      + slikk104_current_inventory
+      + slikk105_current_inventory
+      + slikk106_current_inventory
+      + slikk107_current_inventory
+      + dhlblr101_current_inventory
+    ) AS total_current_inventory,
+
+    (
+        slikk101_in_transit_inventory
+      + slikk102_in_transit_inventory
+      + slikk103_in_transit_inventory
+      + slikk104_in_transit_inventory
+      + slikk105_in_transit_inventory
+      + slikk106_in_transit_inventory
+      + slikk107_in_transit_inventory
+      + dhlblr101_in_transit_inventory
+    ) AS total_in_transit_inventory
+
+  FROM inventory_base
+),
+
+
+-- -----------------------------------------------------
+-- 3H. Final inventory master
+-- Inventory block ends here
+-- -----------------------------------------------------
+
+inventory_master AS (
+  SELECT
+    *,
+
+    total_current_inventory
+      + total_in_transit_inventory
+        AS total_effective_inventory
+
+  FROM inventory_totals
+),
+
+
+-- =====================================================
+-- BLOCK 4: SALES BASE
+-- Common source for grading and pivotal calculation
+-- =====================================================
+
+sales_base AS (
+  SELECT
+    DATE(
+      oo.create_date,
+      'Asia/Kolkata'
+    ) AS order_date,
+
+    pm.product_id,
+    pm.style_id,
+    pm.normalized_size,
+
+    COALESCE(
+      SAFE_CAST(oi.quantity AS NUMERIC),
+      0
+    ) AS qty,
+
+    COALESCE(
+      SAFE_CAST(oi.sp AS NUMERIC),
+      0
+    )
+    *
+    COALESCE(
+      SAFE_CAST(oi.quantity AS NUMERIC),
+      0
+    ) AS gmv,
+
+    CASE
+      WHEN oo.status NOT IN (
+        'CANCELLED',
+        'DECLINED',
+        'RTO_CANCELLED',
+        'RTO_DELIVERED',
+        'RTO_INITIATED'
+      )
+
+      THEN COALESCE(
+        SAFE_CAST(oi.fulfilled_quantity AS NUMERIC),
+        0
+      )
+
+      ELSE 0
+    END AS fulfilled_qty
+
+  FROM
+    `slikk-prod.slikkprodpublic.order_order` oo
+
+  JOIN
+    `slikk-prod.slikkprodpublic.order_orderitem` oi
+    ON oo.id = oi.order_id
+
+  JOIN product_master pm
+    ON oi.product_id = pm.product_id
+
+  CROSS JOIN config c
+
+  WHERE
+    oo.status NOT IN ('OPEN', 'FAILED')
+
+    AND oo.delivery_type != 'EXCHANGE'
+
+    AND (
+      DATE(oo.create_date, 'Asia/Kolkata')
+        BETWEEN c.baseline_start_date
+        AND c.baseline_end_date
+
+      OR
+
+      DATE(oo.create_date, 'Asia/Kolkata')
+        BETWEEN c.actual_start_date
+        AND c.actual_end_date
+    )
+),
+
+baseline_sales AS (
+  SELECT
+    s.style_id,
+
+    SUM(s.qty) AS baseline_qty,
+    SUM(s.gmv) AS baseline_gmv
+
+  FROM sales_base s
+
+  CROSS JOIN config c
+
+  WHERE
+    s.order_date BETWEEN
+      c.baseline_start_date
+      AND c.baseline_end_date
+
+  GROUP BY 1
+),
+
+actual_sales AS (
+  SELECT
+    s.style_id,
+
+    SUM(s.qty) AS actual_qty,
+    SUM(s.gmv) AS actual_gmv
+
+  FROM sales_base s
+
+  CROSS JOIN config c
+
+  WHERE
+    s.order_date BETWEEN
+      c.actual_start_date
+      AND c.actual_end_date
+
+  GROUP BY 1
+),
+
+
+-- =====================================================
+-- BLOCK 5: STYLE POPULATION
+-- Baseline sold OR actual sold OR inventory presence
+-- =====================================================
+
+style_population AS (
+  SELECT DISTINCT
+    style_id
+
+  FROM baseline_sales
+
+  WHERE baseline_qty > 0
+
+  UNION DISTINCT
+
+  SELECT DISTINCT
+    style_id
+
+  FROM actual_sales
+
+  WHERE actual_qty > 0
+
+  UNION DISTINCT
+
+  SELECT DISTINCT
+    style_id
+
+  FROM inventory_master
+
+  WHERE
+    style_id IS NOT NULL
+    AND TRIM(CAST(style_id AS STRING)) != ''
+
+  -- No effective inventory > 0 filter
+  -- No active status filter
+),
+
+
+-- =====================================================
+-- BLOCK 6: GRADE MASTER
+-- Reusable independent grading block
+-- =====================================================
+
+grade_base AS (
+  SELECT
+    sp.style_id,
+
+    sm.division,
+    sm.brand,
+    sm.gender,
+
+    COALESCE(a.actual_qty, 0) AS actual_qty,
+    COALESCE(a.actual_gmv, 0) AS actual_gmv,
+
+    COALESCE(b.baseline_qty, 0) AS baseline_qty,
+    COALESCE(b.baseline_gmv, 0) AS baseline_gmv
+
+  FROM style_population sp
+
+  JOIN style_master sm
+    ON sp.style_id = sm.style_id
+
+  LEFT JOIN actual_sales a
+    ON sp.style_id = a.style_id
+
+  LEFT JOIN baseline_sales b
+    ON sp.style_id = b.style_id
+),
+
+grade_long AS (
+  SELECT
+    style_id,
+    division,
+    brand,
+    gender,
+    grade_type,
+    metric_value
+
+  FROM grade_base
+
+  UNPIVOT (
+    metric_value FOR grade_type IN (
+      actual_qty,
+      actual_gmv,
+      baseline_qty,
+      baseline_gmv
+    )
+  )
+),
+
+grade_ranked AS (
+  SELECT
+    *,
+
+    SUM(metric_value) OVER (
+      PARTITION BY
+        division,
+        brand,
+        gender,
+        grade_type
+    ) AS total_metric,
+
+    SUM(metric_value) OVER (
+      PARTITION BY
+        division,
+        brand,
+        gender,
+        grade_type
+
+      ORDER BY
+        metric_value DESC,
+        style_id
+
+      ROWS BETWEEN
+        UNBOUNDED PRECEDING
+        AND CURRENT ROW
+    ) AS cumulative_metric
+
+  FROM grade_long
+),
+
+grade_classification AS (
+  SELECT
+    style_id,
+    grade_type,
+
+    CASE
+      WHEN metric_value <= 0
+        OR total_metric <= 0
+        THEN 'E'
+
+      WHEN SAFE_DIVIDE(
+        cumulative_metric - metric_value,
+        total_metric
+      ) < 0.20 THEN 'A'
+
+      WHEN SAFE_DIVIDE(
+        cumulative_metric - metric_value,
+        total_metric
+      ) < 0.40 THEN 'B'
+
+      WHEN SAFE_DIVIDE(
+        cumulative_metric - metric_value,
+        total_metric
+      ) < 0.60 THEN 'C'
+
+      WHEN SAFE_DIVIDE(
+        cumulative_metric - metric_value,
+        total_metric
+      ) < 0.80 THEN 'D'
+
+      ELSE 'E'
+    END AS grade
+
+  FROM grade_ranked
+),
+
+grade_master AS (
+  SELECT
+    style_id,
+
+    MAX(
+      IF(
+        grade_type = 'actual_qty',
+        grade,
+        NULL
+      )
+    ) AS actual_qty_grade,
+
+    MAX(
+      IF(
+        grade_type = 'actual_gmv',
+        grade,
+        NULL
+      )
+    ) AS actual_gmv_grade,
+
+    MAX(
+      IF(
+        grade_type = 'baseline_qty',
+        grade,
+        NULL
+      )
+    ) AS baseline_qty_grade,
+
+    MAX(
+      IF(
+        grade_type = 'baseline_gmv',
+        grade,
+        NULL
+      )
+    ) AS baseline_gmv_grade
+
+  FROM grade_classification
+
+  GROUP BY 1
+),
+
+
+-- =====================================================
+-- BLOCK 7: PIVOTAL MASTER
+-- Reusable independent pivotal block
+-- =====================================================
+
+pivotal_catalogue AS (
+  SELECT
+    pm.*
+
+  FROM product_master pm
+
+  JOIN style_population sp
+    ON pm.style_id = sp.style_id
+),
+
+predefined_pivotal AS (
+  SELECT
+    *,
+
+    CASE
+      WHEN normalized_size IS NULL
+        THEN FALSE
+
+      WHEN normalized_size IN (
+        'FREE SIZE',
+        'FREESIZE',
+        'FREE',
+        'ONE SIZE',
+        'ONESIZE',
+        'OS'
+      ) THEN TRUE
+
+      -- Footwear Men
+      WHEN LOWER(division) = 'footwear'
+        AND gender = 'MEN'
+        AND normalized_size IN ('8', '9', '10')
+        THEN TRUE
+
+      -- Footwear Women
+      WHEN LOWER(division) = 'footwear'
+        AND gender = 'WOMEN'
+        AND normalized_size IN ('5', '6', '7')
+        THEN TRUE
+
+      -- Footwear Unisex
+      WHEN LOWER(division) = 'footwear'
+        AND gender = 'UNISEX'
+        AND normalized_size IN (
+          '5', '6', '7', '8', '9', '10'
+        )
+        THEN TRUE
+
+      -- Apparel / Ethnic Men and Unisex
+      WHEN LOWER(division) IN ('apparel', 'ethnic')
+        AND gender IN ('MEN', 'UNISEX')
+        AND normalized_size IN (
+          'M', 'L', 'XL',
+          '32', '34', '36'
+        )
+        THEN TRUE
+
+      -- Apparel / Ethnic Women
+      WHEN LOWER(division) IN ('apparel', 'ethnic')
+        AND gender = 'WOMEN'
+        AND normalized_size IN (
+          'S', 'M', 'L',
+          '28', '30', '32'
+        )
+        THEN TRUE
+
+      -- Other divisions
+      WHEN LOWER(division) NOT IN (
+        'footwear',
+        'apparel',
+        'ethnic'
+      ) THEN TRUE
+
+      ELSE FALSE
+    END AS predefined_pivotal_flag
+
+  FROM pivotal_catalogue
+),
+
+style_pivotal_check AS (
+  SELECT
+    style_id,
+
+    LOGICAL_OR(
+      predefined_pivotal_flag
+    ) AS has_predefined_pivotal
+
+  FROM predefined_pivotal
+
+  GROUP BY 1
+),
+
+-- Last 90 days fulfilled sales by size
+
+size_sales AS (
+  SELECT
+    s.style_id,
+    s.normalized_size,
+
+    SUM(s.fulfilled_qty) AS size_qty
+
+  FROM sales_base s
+
+  CROSS JOIN config c
+
+  WHERE
+    s.order_date BETWEEN
+      c.actual_start_date
+      AND c.actual_end_date
+
+    AND s.normalized_size IS NOT NULL
+
+  GROUP BY 1, 2
+
+  HAVING SUM(s.fulfilled_qty) > 0
+),
+
+size_sales_ranked AS (
+  SELECT
+    *,
+
+    SUM(size_qty) OVER (
+      PARTITION BY style_id
+    ) AS total_style_qty,
+
+    SUM(size_qty) OVER (
+      PARTITION BY style_id
+
+      ORDER BY
+        size_qty DESC,
+        normalized_size
+
+      ROWS BETWEEN
+        UNBOUNDED PRECEDING
+        AND CURRENT ROW
+    ) AS cumulative_size_qty
+
+  FROM size_sales
+),
+
+-- Fallback: sizes contributing first 60% of sales
+
+fallback_pivotal AS (
+  SELECT
+    style_id,
+    normalized_size
+
+  FROM size_sales_ranked
+
+  WHERE
+    SAFE_DIVIDE(
+      cumulative_size_qty - size_qty,
+      total_style_qty
+    ) < 0.60
+),
+
+pivotal_master AS (
+  SELECT
+    p.product_id,
+    p.style_id,
+    p.sku,
+    p.company_code,
+    p.normalized_size,
+
+    CASE
+      WHEN p.normalized_size IS NULL
+        THEN FALSE
+
+      WHEN sp.has_predefined_pivotal
+        THEN p.predefined_pivotal_flag
+
+      WHEN fp.normalized_size IS NOT NULL
+        THEN TRUE
+
+      ELSE FALSE
+    END AS is_pivotal_size
+
+  FROM predefined_pivotal p
+
+  LEFT JOIN style_pivotal_check sp
+    ON p.style_id = sp.style_id
+
+  LEFT JOIN fallback_pivotal fp
+    ON p.style_id = fp.style_id
+    AND p.normalized_size = fp.normalized_size
+),
+
+
+-- =====================================================
+-- BLOCK 8: CATALOGUE SIZE MASTER
+-- All catalogue sizes irrespective of stock or activity
+-- =====================================================
+
+catalogue_size_master AS (
+  SELECT
+    style_id,
+
+    COUNT(
+      DISTINCT normalized_size
+    ) AS total_catalogue_sizes,
+
+    STRING_AGG(
+      DISTINCT normalized_size,
+      ', '
+      ORDER BY normalized_size
+    ) AS catalogue_size_set,
+
+    COUNT(
+      DISTINCT IF(
+        is_pivotal_size,
+        normalized_size,
+        NULL
+      )
+    ) AS total_catalogue_pivotal_sizes,
+
+    STRING_AGG(
+      DISTINCT IF(
+        is_pivotal_size,
+        normalized_size,
+        NULL
+      ),
+      ', '
+      ORDER BY IF(
+        is_pivotal_size,
+        normalized_size,
+        NULL
+      )
+    ) AS catalogue_pivotal_size_set
+
+  FROM pivotal_master
+
+  GROUP BY 1
+),
+
+
+-- =====================================================
+-- BLOCK 9: COMBINED MASTER
+-- Product + Inventory + Pivotal
+-- Retain original product_id mapping
+-- =====================================================
+
+combined_master AS (
+  SELECT
+    pm.product_id,
+    pm.style_id,
+    pm.sku,
+    pm.company_code,
+    pm.normalized_size,
+    pm.is_active,
+
+    COALESCE(
+      pv.is_pivotal_size,
+      FALSE
+    ) AS is_pivotal_size,
+
+    COALESCE(
+      inv.total_effective_inventory, 0
+    ) AS total_effective_inventory,
+
+    COALESCE(
+      inv.total_current_inventory, 0
+    ) AS total_current_inventory,
+
+    COALESCE(
+      inv.total_in_transit_inventory, 0
+    ) AS total_in_transit_inventory,
+
+    COALESCE(
+      inv.total_ds_current_inventory, 0
+    ) AS total_ds_current_inventory,
+
+    COALESCE(
+      inv.total_mh_current_inventory, 0
+    ) AS total_mh_current_inventory,
+
+    COALESCE(
+      inv.slikk101_current_inventory, 0
+    ) AS slikk101_current_inventory,
+
+    COALESCE(
+      inv.slikk103_current_inventory, 0
+    ) AS slikk103_current_inventory,
+
+    COALESCE(
+      inv.slikk104_current_inventory, 0
+    ) AS slikk104_current_inventory,
+
+    COALESCE(
+      inv.slikk105_current_inventory, 0
+    ) AS slikk105_current_inventory,
+
+    COALESCE(
+      inv.slikk106_current_inventory, 0
+    ) AS slikk106_current_inventory,
+
+    COALESCE(
+      inv.slikk107_current_inventory, 0
+    ) AS slikk107_current_inventory,
+
+    COALESCE(
+      inv.slikk102_current_inventory, 0
+    ) AS slikk102_current_inventory,
+
+    COALESCE(
+      inv.dhlblr101_current_inventory, 0
+    ) AS dhlblr101_current_inventory
+
+  FROM product_master pm
+
+  JOIN style_population sp
+    ON pm.style_id = sp.style_id
+
+  LEFT JOIN inventory_master inv
+    ON pm.product_id = inv.product_id
+
+  LEFT JOIN pivotal_master pv
+    ON pm.product_id = pv.product_id
+),
+
+
+-- =====================================================
+-- BLOCK 10: SKU-LEVEL LIVE STOCK FLAG
+-- Positive stock in at least one dark store
+-- =====================================================
+
+sku_inventory_flags AS (
+  SELECT
+    *,
+
+    (
+         slikk101_current_inventory > 0
+      OR slikk103_current_inventory > 0
+      OR slikk104_current_inventory > 0
+      OR slikk105_current_inventory > 0
+      OR slikk106_current_inventory > 0
+      OR slikk107_current_inventory > 0
+    ) AS has_ds_stock
+
+  FROM combined_master
+),
+
+
+-- =====================================================
+-- BLOCK 11: STYLE-LEVEL AGGREGATION
+-- All inventory and size metrics
+-- =====================================================
+
+style_inventory_agg AS (
+  SELECT
+    style_id,
+
+    LOGICAL_OR(is_active) AS is_active,
+
+    LOGICAL_OR(has_ds_stock) AS has_ds_stock,
+
+
+    -- =================================================
+    -- A. TOTAL INVENTORY
+    -- =================================================
+
+    SUM(
+      total_effective_inventory
+    ) AS total_effective_inventory,
+
+    SUM(
+      total_current_inventory
+    ) AS total_current_inventory,
+
+    SUM(
+      total_in_transit_inventory
+    ) AS total_in_transit_inventory,
+
+    SUM(
+      total_mh_current_inventory
+    ) AS total_mh_current_inventory,
+
+    SUM(
+      total_ds_current_inventory
+    ) AS total_ds_current_inventory,
+
+    SUM(
+      slikk101_current_inventory
+    ) AS slikk101_current_inventory,
+
+    SUM(
+      slikk103_current_inventory
+    ) AS slikk103_current_inventory,
+
+    SUM(
+      slikk104_current_inventory
+    ) AS slikk104_current_inventory,
+
+    SUM(
+      slikk105_current_inventory
+    ) AS slikk105_current_inventory,
+
+    SUM(
+      slikk106_current_inventory
+    ) AS slikk106_current_inventory,
+
+    SUM(
+      slikk107_current_inventory
+    ) AS slikk107_current_inventory,
+
+    SUM(
+      slikk102_current_inventory
+    ) AS slikk102_current_inventory,
+
+    SUM(
+      dhlblr101_current_inventory
+    ) AS dhlblr101_current_inventory,
+
+
+    -- =================================================
+    -- B. PIVOTAL INVENTORY
+    -- =================================================
+
+    SUM(IF(
+      is_pivotal_size,
+      total_effective_inventory,
+      0
+    )) AS total_effective_pivotal_inventory,
+
+    SUM(IF(
+      is_pivotal_size,
+      total_current_inventory,
+      0
+    )) AS total_current_pivotal_inventory,
+
+    SUM(IF(
+      is_pivotal_size,
+      total_in_transit_inventory,
+      0
+    )) AS total_in_transit_pivotal_inventory,
+
+    SUM(IF(
+      is_pivotal_size,
+      total_mh_current_inventory,
+      0
+    )) AS total_mh_pivotal_inventory,
+
+    SUM(IF(
+      is_pivotal_size,
+      total_ds_current_inventory,
+      0
+    )) AS total_ds_pivotal_inventory,
+
+    SUM(IF(
+      is_pivotal_size,
+      slikk101_current_inventory,
+      0
+    )) AS slikk101_pivotal_inventory,
+
+    SUM(IF(
+      is_pivotal_size,
+      slikk103_current_inventory,
+      0
+    )) AS slikk103_pivotal_inventory,
+
+    SUM(IF(
+      is_pivotal_size,
+      slikk104_current_inventory,
+      0
+    )) AS slikk104_pivotal_inventory,
+
+    SUM(IF(
+      is_pivotal_size,
+      slikk105_current_inventory,
+      0
+    )) AS slikk105_pivotal_inventory,
+
+    SUM(IF(
+      is_pivotal_size,
+      slikk106_current_inventory,
+      0
+    )) AS slikk106_pivotal_inventory,
+
+    SUM(IF(
+      is_pivotal_size,
+      slikk107_current_inventory,
+      0
+    )) AS slikk107_pivotal_inventory,
+
+    SUM(IF(
+      is_pivotal_size,
+      slikk102_current_inventory,
+      0
+    )) AS slikk102_pivotal_inventory,
+
+    SUM(IF(
+      is_pivotal_size,
+      dhlblr101_current_inventory,
+      0
+    )) AS dhlblr101_pivotal_inventory,
+
+
+    -- =================================================
+    -- C. COMPLETE SIZE AVAILABILITY
+    -- =================================================
+
+    COUNT(DISTINCT IF(
+      total_effective_inventory > 0,
+      normalized_size,
+      NULL
+    )) AS total_effective_available_sizes,
+
+    COUNT(DISTINCT IF(
+      total_current_inventory > 0,
+      normalized_size,
+      NULL
+    )) AS total_current_available_sizes,
+
+    COUNT(DISTINCT IF(
+      has_ds_stock,
+      normalized_size,
+      NULL
+    )) AS total_ds_available_sizes,
+
+    COUNT(DISTINCT IF(
+      slikk102_current_inventory > 0
+      OR dhlblr101_current_inventory > 0,
+      normalized_size,
+      NULL
+    )) AS total_mh_available_sizes,
+
+    COUNT(DISTINCT IF(
+      slikk101_current_inventory > 0,
+      normalized_size,
+      NULL
+    )) AS slikk101_available_sizes,
+
+    COUNT(DISTINCT IF(
+      slikk103_current_inventory > 0,
+      normalized_size,
+      NULL
+    )) AS slikk103_available_sizes,
+
+    COUNT(DISTINCT IF(
+      slikk104_current_inventory > 0,
+      normalized_size,
+      NULL
+    )) AS slikk104_available_sizes,
+
+    COUNT(DISTINCT IF(
+      slikk105_current_inventory > 0,
+      normalized_size,
+      NULL
+    )) AS slikk105_available_sizes,
+
+    COUNT(DISTINCT IF(
+      slikk106_current_inventory > 0,
+      normalized_size,
+      NULL
+    )) AS slikk106_available_sizes,
+
+    COUNT(DISTINCT IF(
+      slikk107_current_inventory > 0,
+      normalized_size,
+      NULL
+    )) AS slikk107_available_sizes,
+
+    COUNT(DISTINCT IF(
+      slikk102_current_inventory > 0,
+      normalized_size,
+      NULL
+    )) AS slikk102_available_sizes,
+
+    COUNT(DISTINCT IF(
+      dhlblr101_current_inventory > 0,
+      normalized_size,
+      NULL
+    )) AS dhlblr101_available_sizes,
+
+
+    -- =================================================
+    -- D. PIVOTAL SIZE AVAILABILITY
+    -- =================================================
+
+    COUNT(DISTINCT IF(
+      is_pivotal_size
+      AND total_effective_inventory > 0,
+      normalized_size,
+      NULL
+    )) AS total_effective_available_pivotal_sizes,
+
+    COUNT(DISTINCT IF(
+      is_pivotal_size
+      AND total_current_inventory > 0,
+      normalized_size,
+      NULL
+    )) AS total_current_available_pivotal_sizes,
+
+    COUNT(DISTINCT IF(
+      is_pivotal_size
+      AND has_ds_stock,
+      normalized_size,
+      NULL
+    )) AS total_ds_available_pivotal_sizes,
+
+    COUNT(DISTINCT IF(
+      is_pivotal_size
+      AND (
+        slikk102_current_inventory > 0
+        OR dhlblr101_current_inventory > 0
+      ),
+      normalized_size,
+      NULL
+    )) AS total_mh_available_pivotal_sizes,
+
+    COUNT(DISTINCT IF(
+      is_pivotal_size
+      AND slikk101_current_inventory > 0,
+      normalized_size,
+      NULL
+    )) AS slikk101_available_pivotal_sizes,
+
+    COUNT(DISTINCT IF(
+      is_pivotal_size
+      AND slikk103_current_inventory > 0,
+      normalized_size,
+      NULL
+    )) AS slikk103_available_pivotal_sizes,
+
+    COUNT(DISTINCT IF(
+      is_pivotal_size
+      AND slikk104_current_inventory > 0,
+      normalized_size,
+      NULL
+    )) AS slikk104_available_pivotal_sizes,
+
+    COUNT(DISTINCT IF(
+      is_pivotal_size
+      AND slikk105_current_inventory > 0,
+      normalized_size,
+      NULL
+    )) AS slikk105_available_pivotal_sizes,
+
+    COUNT(DISTINCT IF(
+      is_pivotal_size
+      AND slikk106_current_inventory > 0,
+      normalized_size,
+      NULL
+    )) AS slikk106_available_pivotal_sizes,
+
+    COUNT(DISTINCT IF(
+      is_pivotal_size
+      AND slikk107_current_inventory > 0,
+      normalized_size,
+      NULL
+    )) AS slikk107_available_pivotal_sizes,
+
+    COUNT(DISTINCT IF(
+      is_pivotal_size
+      AND slikk102_current_inventory > 0,
+      normalized_size,
+      NULL
+    )) AS slikk102_available_pivotal_sizes,
+
+    COUNT(DISTINCT IF(
+      is_pivotal_size
+      AND dhlblr101_current_inventory > 0,
+      normalized_size,
+      NULL
+    )) AS dhlblr101_available_pivotal_sizes
+
+  FROM sku_inventory_flags
+
+  GROUP BY style_id
+),
+
+
+-- =====================================================
+-- ADDITIONAL BLOCK: SIZE-WISE INVENTORY FOR DASHBOARD V7
+-- Same SKU rows as existing style aggregation; no new filters
+-- =====================================================
+
+style_size_inventory AS (
+  SELECT
+    style_id,
+    normalized_size,
+    SUM(total_effective_inventory) AS total_effective_inventory,
+    SUM(total_mh_current_inventory) AS total_mh_current_inventory,
+    SUM(total_ds_current_inventory) AS total_ds_current_inventory,
+    SUM(slikk101_current_inventory) AS slikk101_current_inventory,
+    SUM(slikk103_current_inventory) AS slikk103_current_inventory,
+    SUM(slikk104_current_inventory) AS slikk104_current_inventory,
+    SUM(slikk105_current_inventory) AS slikk105_current_inventory,
+    SUM(slikk106_current_inventory) AS slikk106_current_inventory,
+    SUM(slikk107_current_inventory) AS slikk107_current_inventory
+  FROM sku_inventory_flags
+  WHERE normalized_size IS NOT NULL
+  GROUP BY style_id, normalized_size
+),
+
+style_size_inventory_json AS (
+  SELECT
+    style_id,
+    TO_JSON_STRING(JSON_OBJECT(
+      ARRAY_AGG(normalized_size ORDER BY normalized_size),
+      ARRAY_AGG(total_effective_inventory ORDER BY normalized_size)
+    )) AS total_effective_size_inventory,
+
+    TO_JSON_STRING(JSON_OBJECT(
+      ARRAY_AGG(normalized_size ORDER BY normalized_size),
+      ARRAY_AGG(total_mh_current_inventory ORDER BY normalized_size)
+    )) AS total_mh_current_size_inventory,
+
+    TO_JSON_STRING(JSON_OBJECT(
+      ARRAY_AGG(normalized_size ORDER BY normalized_size),
+      ARRAY_AGG(total_ds_current_inventory ORDER BY normalized_size)
+    )) AS total_ds_current_size_inventory,
+
+    TO_JSON_STRING(JSON_OBJECT(
+      ARRAY_AGG(normalized_size ORDER BY normalized_size),
+      ARRAY_AGG(slikk101_current_inventory ORDER BY normalized_size)
+    )) AS slikk101_current_size_inventory,
+
+    TO_JSON_STRING(JSON_OBJECT(
+      ARRAY_AGG(normalized_size ORDER BY normalized_size),
+      ARRAY_AGG(slikk103_current_inventory ORDER BY normalized_size)
+    )) AS slikk103_current_size_inventory,
+
+    TO_JSON_STRING(JSON_OBJECT(
+      ARRAY_AGG(normalized_size ORDER BY normalized_size),
+      ARRAY_AGG(slikk104_current_inventory ORDER BY normalized_size)
+    )) AS slikk104_current_size_inventory,
+
+    TO_JSON_STRING(JSON_OBJECT(
+      ARRAY_AGG(normalized_size ORDER BY normalized_size),
+      ARRAY_AGG(slikk105_current_inventory ORDER BY normalized_size)
+    )) AS slikk105_current_size_inventory,
+
+    TO_JSON_STRING(JSON_OBJECT(
+      ARRAY_AGG(normalized_size ORDER BY normalized_size),
+      ARRAY_AGG(slikk106_current_inventory ORDER BY normalized_size)
+    )) AS slikk106_current_size_inventory,
+
+    TO_JSON_STRING(JSON_OBJECT(
+      ARRAY_AGG(normalized_size ORDER BY normalized_size),
+      ARRAY_AGG(slikk107_current_inventory ORDER BY normalized_size)
+    )) AS slikk107_current_size_inventory
+  FROM style_size_inventory
+  GROUP BY style_id
+),
+
+-- =====================================================
+-- BLOCK 12: FINAL STYLE INVENTORY MASTER
+-- Join grade and catalogue size masters
+-- =====================================================
+
+style_inventory_master AS (
+  SELECT
+    c.snapshot_date,
+
+    sm.division,
+    sm.brand,
+    sm.category,
+    sm.article_type,
+    sm.gender,
+    sm.style_id,
+
+    -- ACTIVE AND LIVE FLAGS
+
+    ia.is_active,
+    ia.has_ds_stock,
+
+    -- GRADES
+
+    gm.actual_qty_grade,
+    gm.actual_gmv_grade,
+    gm.baseline_qty_grade,
+    gm.baseline_gmv_grade,
+
+    -- TOTAL INVENTORY
+
+    ia.total_effective_inventory,
+    ia.total_current_inventory,
+    ia.total_in_transit_inventory,
+    ia.total_mh_current_inventory,
+    ia.total_ds_current_inventory,
+
+    ia.slikk101_current_inventory,
+    ia.slikk103_current_inventory,
+    ia.slikk104_current_inventory,
+    ia.slikk105_current_inventory,
+    ia.slikk106_current_inventory,
+    ia.slikk107_current_inventory,
+    ia.slikk102_current_inventory,
+    ia.dhlblr101_current_inventory,
+
+    -- PIVOTAL INVENTORY
+
+    ia.total_effective_pivotal_inventory,
+    ia.total_current_pivotal_inventory,
+    ia.total_in_transit_pivotal_inventory,
+    ia.total_mh_pivotal_inventory,
+    ia.total_ds_pivotal_inventory,
+
+    ia.slikk101_pivotal_inventory,
+    ia.slikk103_pivotal_inventory,
+    ia.slikk104_pivotal_inventory,
+    ia.slikk105_pivotal_inventory,
+    ia.slikk106_pivotal_inventory,
+    ia.slikk107_pivotal_inventory,
+    ia.slikk102_pivotal_inventory,
+    ia.dhlblr101_pivotal_inventory,
+
+    -- NON-PIVOTAL INVENTORY
+
+    ia.total_effective_inventory
+      - ia.total_effective_pivotal_inventory
+        AS total_effective_non_pivotal_inventory,
+
+    ia.total_current_inventory
+      - ia.total_current_pivotal_inventory
+        AS total_current_non_pivotal_inventory,
+
+    ia.total_in_transit_inventory
+      - ia.total_in_transit_pivotal_inventory
+        AS total_in_transit_non_pivotal_inventory,
+
+    ia.total_mh_current_inventory
+      - ia.total_mh_pivotal_inventory
+        AS total_mh_non_pivotal_inventory,
+
+    ia.total_ds_current_inventory
+      - ia.total_ds_pivotal_inventory
+        AS total_ds_non_pivotal_inventory,
+
+    ia.slikk101_current_inventory
+      - ia.slikk101_pivotal_inventory
+        AS slikk101_non_pivotal_inventory,
+
+    ia.slikk103_current_inventory
+      - ia.slikk103_pivotal_inventory
+        AS slikk103_non_pivotal_inventory,
+
+    ia.slikk104_current_inventory
+      - ia.slikk104_pivotal_inventory
+        AS slikk104_non_pivotal_inventory,
+
+    ia.slikk105_current_inventory
+      - ia.slikk105_pivotal_inventory
+        AS slikk105_non_pivotal_inventory,
+
+    ia.slikk106_current_inventory
+      - ia.slikk106_pivotal_inventory
+        AS slikk106_non_pivotal_inventory,
+
+    ia.slikk107_current_inventory
+      - ia.slikk107_pivotal_inventory
+        AS slikk107_non_pivotal_inventory,
+
+    ia.slikk102_current_inventory
+      - ia.slikk102_pivotal_inventory
+        AS slikk102_non_pivotal_inventory,
+
+    ia.dhlblr101_current_inventory
+      - ia.dhlblr101_pivotal_inventory
+        AS dhlblr101_non_pivotal_inventory,
+
+    -- COMPLETE SIZE SET
+
+    cs.catalogue_size_set,
+    cs.total_catalogue_sizes,
+
+    ia.total_effective_available_sizes,
+    ia.total_current_available_sizes,
+    ia.total_mh_available_sizes,
+    ia.total_ds_available_sizes,
+
+    ia.slikk101_available_sizes,
+    ia.slikk103_available_sizes,
+    ia.slikk104_available_sizes,
+    ia.slikk105_available_sizes,
+    ia.slikk106_available_sizes,
+    ia.slikk107_available_sizes,
+    ia.slikk102_available_sizes,
+    ia.dhlblr101_available_sizes,
+
+    -- PIVOTAL SIZE SET
+
+    cs.catalogue_pivotal_size_set,
+    cs.total_catalogue_pivotal_sizes,
+
+    ia.total_effective_available_pivotal_sizes,
+    ia.total_current_available_pivotal_sizes,
+    ia.total_mh_available_pivotal_sizes,
+    ia.total_ds_available_pivotal_sizes,
+
+    ia.slikk101_available_pivotal_sizes,
+    ia.slikk103_available_pivotal_sizes,
+    ia.slikk104_available_pivotal_sizes,
+    ia.slikk105_available_pivotal_sizes,
+    ia.slikk106_available_pivotal_sizes,
+    ia.slikk107_available_pivotal_sizes,
+    ia.slikk102_available_pivotal_sizes,
+    ia.dhlblr101_available_pivotal_sizes
+
+  FROM style_inventory_agg ia
+
+  JOIN style_master sm
+    ON ia.style_id = sm.style_id
+
+  LEFT JOIN grade_master gm
+    ON ia.style_id = gm.style_id
+
+  LEFT JOIN catalogue_size_master cs
+    ON ia.style_id = cs.style_id
+
+  CROSS JOIN config c
+)
+
+
+-- =====================================================
+-- BLOCK 13: FINAL REPORTING VIEW
+-- Change only this block for aggregated reporting
+-- =====================================================
+
+SELECT
+  s.*,
+  COALESCE(sz.total_effective_size_inventory, '{}') AS total_effective_size_inventory,
+  COALESCE(sz.total_mh_current_size_inventory, '{}') AS total_mh_current_size_inventory,
+  COALESCE(sz.total_ds_current_size_inventory, '{}') AS total_ds_current_size_inventory,
+  COALESCE(sz.slikk101_current_size_inventory, '{}') AS slikk101_current_size_inventory,
+  COALESCE(sz.slikk103_current_size_inventory, '{}') AS slikk103_current_size_inventory,
+  COALESCE(sz.slikk104_current_size_inventory, '{}') AS slikk104_current_size_inventory,
+  COALESCE(sz.slikk105_current_size_inventory, '{}') AS slikk105_current_size_inventory,
+  COALESCE(sz.slikk106_current_size_inventory, '{}') AS slikk106_current_size_inventory,
+  COALESCE(sz.slikk107_current_size_inventory, '{}') AS slikk107_current_size_inventory
+
+FROM style_inventory_master s
+
+LEFT JOIN style_size_inventory_json sz
+  ON s.style_id = sz.style_id
+
+CROSS JOIN config c
+
+WHERE
+  (
+    c.division_filter IS NULL
+
+    OR LOWER(TRIM(s.division)) =
+       LOWER(TRIM(c.division_filter))
+  )
+
+  AND (
+    c.brand_filter IS NULL
+
+    OR LOWER(TRIM(s.brand)) =
+       LOWER(TRIM(c.brand_filter))
+  )
+
+ORDER BY
+  s.division,
+  s.brand,
+  s.category,
+  s.article_type,
+  s.gender,
+  s.style_id
